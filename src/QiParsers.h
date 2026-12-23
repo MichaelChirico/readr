@@ -2,6 +2,8 @@
 #define FASTREAD_QI_PARSERS
 
 #include "Rinternals.h"
+#include <cmath>
+#include <cstdint>
 
 /*
     An STL iterator-based string to floating point number conversion.
@@ -21,41 +23,28 @@ bsd_strtod(const char* begin, const char** endptr, const char decimal_mark) {
     *endptr = begin;
     return NA_REAL;
   }
-  int sign = 0, expSign = 0, i;
-  double fraction, dblExp;
-  const char* p;
-  char c;
+  bool sign = false;
+  const char* p = begin;
+  const char* end = *endptr;
 
-  /* Exponent read from "EX" field. */
-  int exp = 0;
+  /* Maximum significant decimal digits retained in uint64_t mantissa. */
+  static const int maxSigDigits = 18;
 
-  /* Exponent that derives from the fractional part.  Under normal
-   * circumstances, it is the negative of the number of digits in F.
-   * However, if I is very long, the last digits of I get dropped
-   * (otherwise a long I with a large negative exponent could cause an
-   * unnecessary overflow on I alone).  In this case, fracExp is
-   * incremented one for each dropped digit. */
-  int fracExp = 0;
+  /* Largest k such that 10^k is finite in IEEE 754 binary64. */
+  static const int maxFinitePow10 = 308;
 
-  /* Number of digits in mantissa. */
-  int mantSize;
+  /* With at most 18 significant digits, any totalExp < -350 (<= -351) is below
+   * 1e-333 and guaranteed to underflow to 0.0 (and |totalExp| - 308 <= 42 fits
+   * in powersOf10). */
+  static const int minNonZeroExp = -350;
 
-  /* Number of mantissa digits BEFORE decimal point. */
-  int decPt;
-
-  /* Temporarily holds location of exponent in str. */
-  const char* pExp;
-
-  /* Largest possible base 10 exponent.
-   * Any exponent larger than this will already
-   * produce underflow or overflow, so there's
-   * no need to worry about additional digits. */
-  static int maxExponent = 307;
+  /* Saturation cap on parsed exponent digits to prevent int64_t overflow. */
+  static const std::int64_t maxParsedExp = 1000000000LL;
 
   /* Table giving binary powers of 10.
    * Entry is 10^2^i.  Used to convert decimal
    * exponents into floating-point numbers. */
-  static double powersOf10[] = {
+  static const double powersOf10[] = {
       1e1,
       1e2,
       1e4,
@@ -84,126 +73,140 @@ bsd_strtod(const char* begin, const char** endptr, const char decimal_mark) {
   /*
    * Strip off leading blanks and check for a sign.
    */
-  p = begin;
-  while (p != *endptr && (*p == ' ' || *p == '\t'))
+  while (p != end && (*p == ' ' || *p == '\t'))
     ++p;
-  if (p != *endptr && *p == '-') {
-    sign = 1;
+  if (p != end && *p == '-') {
+    sign = true;
     ++p;
-  } else if (p != *endptr && *p == '+')
+  } else if (p != end && *p == '+') {
     ++p;
+  }
 
   /* If we don't have a digit or decimal point something is wrong, so return an
    * NA */
-  if (!(isdigit(*p) || *p == decimal_mark)) {
-    *endptr = p;
+  if (p == end || !((*p >= '0' && *p <= '9') || *p == decimal_mark)) {
+    *endptr = begin;
     return NA_REAL;
   }
 
   /*
-   * Count the number of digits in the mantissa (including the decimal
-   * point), and also locate the decimal point.
+   * Accumulate up to maxSigDigits significant digits in uint64_t, skipping
+   * leading zeros so they do not consume mantissa precision. Track the
+   * decimal shift in int64_t: positive for dropped integer digits, negative
+   * for fractional digits retained (or leading zeros after the decimal point).
    */
-  decPt = -1;
-  for (mantSize = 0; p != *endptr; ++mantSize) {
-    c = *p;
-    if (!isdigit(c)) {
-      if (c != decimal_mark || decPt >= 0)
-        break;
-      decPt = mantSize;
+  std::uint64_t mantissa = 0;
+  int sigDigits = 0;
+  bool hasDigit = false;
+  std::int64_t fracExp = 0;
+
+  while (p != end && *p == '0') {
+    hasDigit = true;
+    ++p;
+  }
+  while (p != end && *p >= '0' && *p <= '9') {
+    hasDigit = true;
+    if (sigDigits < maxSigDigits) {
+      mantissa = mantissa * 10 + static_cast<std::uint64_t>(*p - '0');
+      ++sigDigits;
+    } else {
+      ++fracExp;
     }
     ++p;
   }
-
-  /*
-   * Now suck up the digits in the mantissa.  Use two integers to
-   * collect 9 digits each (this is faster than using floating-point).
-   * If the mantissa has more than 18 digits, ignore the extras, since
-   * they can't affect the value anyway.
-   */
-  pExp = p;
-  p -= mantSize;
-  if (decPt < 0)
-    decPt = mantSize;
-  else
-    --mantSize; /* One of the digits was the point. */
-
-  if (mantSize > 2 * 9)
-    mantSize = 2 * 9;
-  fracExp = decPt - mantSize;
-  if (mantSize == 0) {
-    fraction = 0.0;
-    p = begin;
-    goto done;
-  } else {
-    int frac1, frac2;
-
-    for (frac1 = 0; mantSize > 9 && p != *endptr; --mantSize) {
-      c = *p++;
-      if (c == decimal_mark)
-        c = *p++;
-      frac1 = frac1 * 10 + (c - '0');
+  if (p != end && *p == decimal_mark) {
+    ++p;
+    if (sigDigits == 0) {
+      while (p != end && *p == '0') {
+        hasDigit = true;
+        --fracExp;
+        ++p;
+      }
     }
-    for (frac2 = 0; mantSize > 0 && p != *endptr; --mantSize) {
-      c = *p++;
-      if (c == decimal_mark)
-        c = *p++;
-      frac2 = frac2 * 10 + (c - '0');
+    while (p != end && *p >= '0' && *p <= '9') {
+      hasDigit = true;
+      if (sigDigits < maxSigDigits) {
+        mantissa = mantissa * 10 + static_cast<std::uint64_t>(*p - '0');
+        ++sigDigits;
+        --fracExp;
+      }
+      ++p;
     }
-    fraction = (double)1000000000 * frac1 + frac2;
+  }
+
+  if (!hasDigit) {
+    *endptr = begin;
+    return NA_REAL;
   }
 
   /*
-   * Skim off the exponent.
+   * Skim off the exponent. Rewind to the exponent marker if no digits follow
+   * so dangling markers such as "1e" or "1e+" are left as trailing input.
    */
-  p = pExp;
-  if (p != *endptr &&
+  bool expSign = false;
+  std::int64_t exp = 0;
+  if (p != end &&
       (*p == 'E' || *p == 'e' || *p == 'S' || *p == 's' || *p == 'F' ||
        *p == 'f' || *p == 'D' || *p == 'd' || *p == 'L' || *p == 'l')) {
+    const char* pExp = p;
     ++p;
-    if (p != *endptr && *p == '-') {
-      expSign = 1;
+    if (p != end && *p == '-') {
+      expSign = true;
       ++p;
-    } else if (p != *endptr && *p == '+')
+    } else if (p != end && *p == '+') {
       ++p;
-    else if (!isdigit(*p)) {
-      --p;
-      goto done;
     }
-    while (p != *endptr && isdigit(*p))
-      exp = exp * 10 + (*p++ - '0');
+    if (p == end || !(*p >= '0' && *p <= '9')) {
+      p = pExp;
+      expSign = false;
+    } else {
+      while (p != end && (*p >= '0' && *p <= '9')) {
+        if (exp < maxParsedExp) {
+          exp = exp * 10 + (*p - '0');
+        }
+        ++p;
+      }
+    }
   }
-  if (expSign)
-    exp = fracExp - exp;
-  else
-    exp = fracExp + exp;
 
   /*
-   * Generate a floating-point number that represents the exponent.
-   * Do this by processing the exponent one bit at a time to combine
-   * many powers of 2 of 10. Then combine the exponent with the
-   * fraction.
+   * Scale the mantissa by 10^totalExp using binary powers of 10.
+   * For negative exponents beyond 1e308, divide by the smaller remainder first
+   * (keeping the intermediate value normal) and then by 1e308.
    */
-  if (exp < 0) {
-    expSign = 1;
-    exp = -exp;
-  } else
-    expSign = 0;
-  if (exp > maxExponent)
-    exp = maxExponent;
-  dblExp = 1.0;
-  for (i = 0; exp; exp >>= 1, ++i)
-    if (exp & 01)
-      dblExp *= powersOf10[i];
-  if (expSign)
-    fraction /= dblExp;
-  else
-    fraction *= dblExp;
-
-done:
-  if (p != *endptr) {
-    *endptr = p;
+  double fraction = static_cast<double>(mantissa);
+  if (mantissa != 0) {
+    std::int64_t totalExp = expSign ? (fracExp - exp) : (fracExp + exp);
+    if (totalExp > maxFinitePow10) {
+      fraction = HUGE_VAL;
+    } else if (totalExp < minNonZeroExp) {
+      fraction = 0.0;
+    } else if (totalExp != 0) {
+      bool neg = totalExp < 0;
+      int absExp = static_cast<int>(neg ? -totalExp : totalExp);
+      bool splitDiv = false;
+      if (neg && absExp > maxFinitePow10) {
+        splitDiv = true;
+        absExp -= maxFinitePow10;
+      }
+      double dblExp = 1.0;
+      for (int i = 0; absExp; absExp >>= 1, ++i) {
+        if (absExp & 1) {
+          dblExp *= powersOf10[i];
+        }
+      }
+      if (neg) {
+        fraction /= dblExp;
+        if (splitDiv) {
+          fraction /= 1e308;
+        }
+      } else {
+        fraction *= dblExp;
+      }
+    }
   }
+
+  *endptr = p;
   return sign ? -fraction : fraction;
 }
 

@@ -1,5 +1,7 @@
 # readr (development version)
 
+* `parse_double()`, `type_convert()`, and edition 1 readers now accurately parse very small doubles (such as `1e-320`), large doubles up to `.Machine$double.xmax`, overflowing exponents (returning `Inf`/`-Inf` instead of clamping, wrapping, or crashing R), and doubles with many leading zeros; `parse_double()` and `col_double()` also now reject bare signs and incomplete exponents such as `"1e+"` (https://github.com/tidyverse/vroom/issues/656).
+
 # readr 2.2.0
 
 This release advances many deprecations.
